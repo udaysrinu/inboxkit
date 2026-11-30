@@ -315,15 +315,22 @@ class GmailDocuments:
         creds = self._load_credentials(Credentials)
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
+                from google.auth.exceptions import RefreshError
+                try:
+                    creds.refresh(Request())
+                except RefreshError:
+                    # Google rejected the saved token: consent revoked, or an app still in "Testing" (its
+                    # refresh tokens die after 7 days). Ask again rather than fail every run from here on.
+                    creds = None
+            if not creds or not creds.valid:
                 config = self._client()
                 if config is None:
                     raise RuntimeError(
                         f"Gmail isn't set up for {self._app}: pass client_config, or save Desktop OAuth "
                         f"credentials at {self._secret}.")
+                # timeout: an unattended run (a scheduled sync) must fail, not wait forever for a click
                 creds = InstalledAppFlow.from_client_config(config, SCOPES).run_local_server(
-                    port=0, open_browser=True, authorization_prompt_message="",
+                    port=0, open_browser=True, authorization_prompt_message="", timeout_seconds=300,
                     success_message=f"Connected. You can close this tab and return to {self._app}.")
             self._store().set(self.TOKEN_KEY, creds.to_json())
         return build("gmail", "v1", credentials=creds, cache_discovery=False)
