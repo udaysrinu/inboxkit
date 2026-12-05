@@ -319,7 +319,7 @@ class GmailDocuments:
             fn = part.get("filename", "")
             if fn.lower().endswith(self._ext) and body.get("attachmentId"):
                 found.append({"filename": fn, "attachment_id": body["attachmentId"]})
-            mt = part.get("mimeType", "")
+            mt = (part.get("mimeType", "") or "").lower().split(";")[0].strip()   # "Message/RFC822; x=y" is still a message
             # The body is the sender's own words only: text inside a forwarded or attached message is someone
             # else's, and the signature that authenticates this mail says nothing about it.
             if not inner and not fn and mt in ("text/plain", "text/html") and body.get("data") and mt not in texts:

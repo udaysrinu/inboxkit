@@ -254,7 +254,7 @@ def test_fetch_text_reads_the_email_itself():
     full["payload"]["parts"].insert(0, {"mimeType": "text/plain", "filename": "", "body": {"data": enc("plain wins")}})
     assert GmailDocuments("from:x", app="t", service=svc).fetch_text()[0].text == "plain wins"
     # text inside a forwarded message is not the sender's: the outer mail's signature does not cover it
-    full["payload"]["parts"] = [{"mimeType": "message/rfc822", "filename": "", "body": {}, "parts": [
+    full["payload"]["parts"] = [{"mimeType": "Message/RFC822; name=x", "filename": "", "body": {}, "parts": [
         {"mimeType": "text/plain", "filename": "", "body": {"data": enc("forged order")}}]},
         {"mimeType": "text/plain", "filename": "", "body": {"data": enc("the real body")}}]
     assert GmailDocuments("from:x", app="t", service=svc).fetch_text()[0].text == "the real body"
