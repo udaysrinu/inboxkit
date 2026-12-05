@@ -34,6 +34,15 @@ _MAX_PAGE = 500
 DEFAULT_LIMIT = 1000
 
 
+def _html_text(h: str) -> str:
+    """An HTML email as plain lines: scripts and styles dropped, block ends kept as line breaks."""
+    import html
+    h = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", h)
+    h = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|td|th|li|h[1-6])>", "\n", h)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", h))
+    return "\n".join(x for x in (re.sub(r"[ \t\u00a0]+", " ", l).strip() for l in t.splitlines()) if x)
+
+
 @dataclass
 class Document:
     """One attachment, with enough of its email to say what it is and when it came."""
@@ -49,6 +58,10 @@ class Document:
 
     #: Gmail's labelIds for the message, e.g. ["INBOX", "CATEGORY_UPDATES"]
     labels: list = field(default_factory=list)
+    #: the email's own text (fetch_text() only): its text/plain part, else its HTML with the tags stripped
+    text: str = ""
+    #: the email's HTML part as sent (fetch_text() only), for reading tables: "" when the mail has none
+    html: str = ""
 
     def authenticated(self, domain: str, authserv: str = "mx.google.com", allow_spf_only: bool = False) -> Optional[str]:
         """None if this mail provably comes from `domain` (or a subdomain of it), else why not. Fails closed.
@@ -238,8 +251,33 @@ class GmailDocuments:
         downloaded again, which makes a daily incremental sync cheap and idempotent.
         """
         svc = self._service or self.authorize()
-        skip = set(skip_ids)
         out: List[Document] = []
+        for mid in self._ids(svc, limit, skip_ids):
+            head, atts, _, _ = self._attachments(svc, mid)
+            for att in atts:
+                data = self._download(svc, mid, att["attachment_id"])
+                out.append(Document(mid, att["filename"], data, head.get("subject", ""),
+                                    head.get("from", ""), head.get("date", ""), head["_raw"], head["_labels"]))
+        return out
+
+    def fetch_text(self, limit: int = DEFAULT_LIMIT, skip_ids: Iterable[str] = ()) -> List[Document]:
+        """Every matching message's own text, one Document each (filename "", data b"", `text` set).
+
+        For senders that put the facts in the email instead of an attachment: a broker's per-trade
+        confirmation that says "Shares: 20.000000" in its body, with no PDF anywhere. Paging, `skip_ids`
+        and `truncated` behave exactly as in fetch(). Check the sender with authenticated(), as for a PDF.
+        """
+        svc = self._service or self.authorize()
+        out: List[Document] = []
+        for mid in self._ids(svc, limit, skip_ids):
+            head, _, text, html = self._attachments(svc, mid)
+            out.append(Document(mid, "", b"", head.get("subject", ""), head.get("from", ""), head.get("date", ""),
+                                head["_raw"], head["_labels"], text, html))
+        return out
+
+    def _ids(self, svc, limit: int, skip_ids: Iterable[str]):
+        """Matching message ids, newest first, paged; sets `truncated` when the limit cuts history off."""
+        skip = set(skip_ids)
         self.truncated = False
         seen = 0
         token = None
@@ -249,13 +287,8 @@ class GmailDocuments:
                 userId="me", q=self._query, maxResults=page, pageToken=token).execute(num_retries=self.retries)
             msgs = resp.get("messages", [])
             for m in msgs:
-                if m["id"] in skip:
-                    continue
-                head, atts = self._attachments(svc, m["id"])
-                for att in atts:
-                    data = self._download(svc, m["id"], att["attachment_id"])
-                    out.append(Document(m["id"], att["filename"], data, head.get("subject", ""),
-                                        head.get("from", ""), head.get("date", ""), head["_raw"], head["_labels"]))
+                if m["id"] not in skip:
+                    yield m["id"]
             seen += len(msgs)
             token = resp.get("nextPageToken")
             if not token:
@@ -263,7 +296,6 @@ class GmailDocuments:
             if limit and seen >= limit:
                 self.truncated = True          # more history exists than we were allowed to read
                 break
-        return out
 
     # -- helpers -----------------------------------------------------------
     def _attachments(self, svc, msg_id: str):
@@ -274,19 +306,24 @@ class GmailDocuments:
         for n, v in raw:
             head.setdefault(n.lower(), v)          # the first occurrence, for subject/from/date
         found: List[dict] = []
+        texts = {}
 
         def walk(part):
             body = part.get("body", {}) or {}
             fn = part.get("filename", "")
             if fn.lower().endswith(self._ext) and body.get("attachmentId"):
                 found.append({"filename": fn, "attachment_id": body["attachmentId"]})
+            mt = part.get("mimeType", "")
+            if not fn and mt in ("text/plain", "text/html") and body.get("data") and mt not in texts:
+                texts[mt] = base64.urlsafe_b64decode(body["data"].encode("utf-8")).decode("utf-8", "replace")
             for c in part.get("parts", []) or []:
                 walk(c)
 
         walk(payload)
         head["_raw"] = raw
         head["_labels"] = full.get("labelIds", []) or []
-        return head, found
+        text = texts.get("text/plain") or _html_text(texts.get("text/html", ""))
+        return head, found, text, texts.get("text/html", "")
 
     def _download(self, svc, msg_id: str, attachment_id: str) -> bytes:
         att = svc.users().messages().attachments().get(

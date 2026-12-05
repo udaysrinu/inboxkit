@@ -228,3 +228,28 @@ def test_spoofing_attempts_are_refused():
 
 def test_mail_you_sent_is_not_received_mail():
     assert _doc(GOOD, labels=["SENT"]).authenticated("mail.example.com")
+
+
+def test_fetch_text_reads_the_email_itself():
+    """A broker that sends the trade in the email body, no attachment: fetch_text() returns that text, the HTML
+    flattened to lines with styles dropped, and the headers needed for authenticated(); paging is fetch()'s own."""
+    import base64
+    enc = lambda s: base64.urlsafe_b64encode(s.encode()).decode()
+    html = ("<html><style>p{color:red}</style><body><p>Your BUY order is successful.</p>"
+            "<table><tr><td>Ticker:</td></tr><tr><td>ACME Corp</td></tr><tr><td>Shares:</td></tr>"
+            "<tr><td>20.000000</td></tr></table>&amp; more</body></html>")
+    svc = _FakeService(["m1", "m2"])
+    full = {"payload": {"headers": [{"name": "From", "value": "Broker <trades@broker.example>"},
+                                    {"name": "Subject", "value": "BUY order of ACME Corp for $500 is successful"}],
+                        "parts": [{"mimeType": "text/html", "filename": "", "body": {"data": enc(html)}}]},
+            "labelIds": ["INBOX"]}
+    svc.msgs.get = lambda userId, id, format=None, messageId=None: _Exec(full)
+    docs = GmailDocuments("from:x", app="t", service=svc).fetch_text()
+    assert len(docs) == 2 and docs[0].filename == "" and docs[0].data == b""
+    assert docs[0].text.splitlines() == ["Your BUY order is successful.", "Ticker:", "ACME Corp", "Shares:",
+                                          "20.000000", "& more"], docs[0].text
+    assert "color" not in docs[0].text and docs[0].sender.endswith("broker.example>")
+    assert docs[0].html == html                         # the HTML as sent, for callers that read its tables
+    # a text/plain part wins over the HTML
+    full["payload"]["parts"].insert(0, {"mimeType": "text/plain", "filename": "", "body": {"data": enc("plain wins")}})
+    assert GmailDocuments("from:x", app="t", service=svc).fetch_text()[0].text == "plain wins"
