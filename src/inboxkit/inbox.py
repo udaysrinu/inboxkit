@@ -34,9 +34,13 @@ _MAX_PAGE = 500
 DEFAULT_LIMIT = 1000
 
 
+_HTML_CAP = 500_000
+
+
 def _html_text(h: str) -> str:
     """An HTML email as plain lines: scripts and styles dropped, block ends kept as line breaks."""
     import html
+    h = h[:_HTML_CAP]                              # a mail body is small; a huge one is not worth the regex time
     h = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", h)
     h = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|td|th|li|h[1-6])>", "\n", h)
     t = html.unescape(re.sub(r"<[^>]+>", " ", h))
@@ -253,7 +257,7 @@ class GmailDocuments:
         svc = self._service or self.authorize()
         out: List[Document] = []
         for mid in self._ids(svc, limit, skip_ids):
-            head, atts, _, _ = self._attachments(svc, mid)
+            head, atts, _ = self._attachments(svc, mid)
             for att in atts:
                 data = self._download(svc, mid, att["attachment_id"])
                 out.append(Document(mid, att["filename"], data, head.get("subject", ""),
@@ -270,7 +274,9 @@ class GmailDocuments:
         svc = self._service or self.authorize()
         out: List[Document] = []
         for mid in self._ids(svc, limit, skip_ids):
-            head, _, text, html = self._attachments(svc, mid)
+            head, _, texts = self._attachments(svc, mid)
+            html = texts.get("text/html", "")
+            text = texts.get("text/plain") or _html_text(html)
             out.append(Document(mid, "", b"", head.get("subject", ""), head.get("from", ""), head.get("date", ""),
                                 head["_raw"], head["_labels"], text, html))
         return out
@@ -308,22 +314,23 @@ class GmailDocuments:
         found: List[dict] = []
         texts = {}
 
-        def walk(part):
+        def walk(part, inner=False):
             body = part.get("body", {}) or {}
             fn = part.get("filename", "")
             if fn.lower().endswith(self._ext) and body.get("attachmentId"):
                 found.append({"filename": fn, "attachment_id": body["attachmentId"]})
             mt = part.get("mimeType", "")
-            if not fn and mt in ("text/plain", "text/html") and body.get("data") and mt not in texts:
+            # The body is the sender's own words only: text inside a forwarded or attached message is someone
+            # else's, and the signature that authenticates this mail says nothing about it.
+            if not inner and not fn and mt in ("text/plain", "text/html") and body.get("data") and mt not in texts:
                 texts[mt] = base64.urlsafe_b64decode(body["data"].encode("utf-8")).decode("utf-8", "replace")
             for c in part.get("parts", []) or []:
-                walk(c)
+                walk(c, inner or mt.startswith("message/") or mt == "multipart/report")
 
         walk(payload)
         head["_raw"] = raw
         head["_labels"] = full.get("labelIds", []) or []
-        text = texts.get("text/plain") or _html_text(texts.get("text/html", ""))
-        return head, found, text, texts.get("text/html", "")
+        return head, found, texts
 
     def _download(self, svc, msg_id: str, attachment_id: str) -> bytes:
         att = svc.users().messages().attachments().get(
